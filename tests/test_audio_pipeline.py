@@ -1,6 +1,9 @@
 """Tests for 5.1 preparation and DCP channel configuration."""
 
 import json
+from argparse import Namespace
+from contextlib import redirect_stdout
+import io
 from pathlib import Path
 import shutil
 import subprocess
@@ -9,6 +12,34 @@ import unittest
 from unittest.mock import patch
 
 import mp4_to_dcp
+
+
+class LoudnessMeasurementTests(unittest.TestCase):
+    def measurements(self, **changes):
+        stats = {
+            "input_i": "-inf",
+            "input_tp": "-inf",
+            "input_lra": "0.00",
+            "input_thresh": "-70.00",
+            "target_offset": "inf",
+        }
+        stats.update(changes)
+        return json.dumps(stats)
+
+    def test_completely_silent_audio_is_identified(self):
+        with self.assertRaises(mp4_to_dcp.SilentAudioError):
+            mp4_to_dcp.parse_loudnorm_stats(self.measurements())
+
+    def test_quiet_but_nonzero_audio_is_not_treated_as_silence(self):
+        with self.assertRaisesRegex(RuntimeError, "too quiet") as error:
+            mp4_to_dcp.parse_loudnorm_stats(self.measurements(input_tp="-85.0"))
+        self.assertNotIsInstance(error.exception, mp4_to_dcp.SilentAudioError)
+
+    def test_invalid_measurements_are_not_treated_as_silence(self):
+        for changes in ({"input_i": "nan"}, {"input_lra": "nan"}):
+            with self.subTest(changes=changes), self.assertRaises(RuntimeError) as error:
+                mp4_to_dcp.parse_loudnorm_stats(self.measurements(**changes))
+            self.assertNotIsInstance(error.exception, mp4_to_dcp.SilentAudioError)
 
 
 class AudioPreparationTests(unittest.TestCase):
@@ -165,6 +196,61 @@ class DcpCommandTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
 class FfmpegIntegrationTests(unittest.TestCase):
+    def test_silent_audio_tracks_complete_conversion_without_gain_correction(self):
+        ffmpeg = shutil.which("ffmpeg")
+        ffprobe = shutil.which("ffprobe")
+        for layout in ("mono", "stereo", "5.1"):
+            with self.subTest(layout=layout), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source = root / "silent.mp4"
+                output = root / "output"
+                master = output / "silent_DCP_NormalizedMaster.mkv"
+                subprocess.run(
+                    [
+                        ffmpeg, "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "color=size=320x180:rate=24:duration=1",
+                        "-f", "lavfi", "-i",
+                        f"anullsrc=channel_layout={layout}:sample_rate=48000",
+                        "-shortest", "-c:v", "mpeg4", "-c:a", "aac", str(source),
+                    ],
+                    check=True,
+                )
+                args = Namespace(
+                    target_lufs=-24.0, max_true_peak=-2.0, audio_stream=0,
+                    audio_mode="auto", name=None, format="both", overwrite=False,
+                    keep_master=True, content_type="trailer",
+                )
+                tool_paths = {"ffmpeg": ffmpeg, "ffprobe": ffprobe}
+                log = io.StringIO()
+                with patch.object(
+                    mp4_to_dcp, "required_tool",
+                    side_effect=lambda name: tool_paths.get(name, name),
+                ), patch.object(
+                    mp4_to_dcp, "create_dcp", return_value=root / "dcp"
+                ) as create_dcp, patch.object(
+                    mp4_to_dcp, "find_sound_file", return_value=master
+                ), patch.object(
+                    mp4_to_dcp, "analyze_audio", wraps=mp4_to_dcp.analyze_audio
+                ) as analyze, patch.object(
+                    mp4_to_dcp, "apply_master_gain"
+                ) as gain, redirect_stdout(log):
+                    result = mp4_to_dcp.convert_one(args, source, output)
+
+                self.assertEqual(result, 0, log.getvalue())
+                self.assertEqual(create_dcp.call_count, 2)
+                self.assertEqual(analyze.call_count, 1)
+                gain.assert_not_called()
+                self.assertIn("Selected audio stream is silent", log.getvalue())
+                self.assertIn("Audio: silent 5.1", log.getvalue())
+                self.assertEqual(mp4_to_dcp.probe_audio_channel_count(ffprobe, master), 6)
+                samples = subprocess.run(
+                    [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(master),
+                     "-map", "0:a:0", "-f", "s24le", "-"],
+                    check=True, capture_output=True,
+                ).stdout
+                self.assertTrue(samples)
+                self.assertFalse(any(samples), "Silent master must contain only silence")
+
     def test_video_only_source_gets_silent_5_1_master(self):
         ffmpeg = shutil.which("ffmpeg")
         ffprobe = shutil.which("ffprobe")

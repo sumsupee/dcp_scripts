@@ -116,9 +116,10 @@ dcpomatic2_create --version
 dcpomatic2_cli --version
 ```
 
-The source must contain video. If it has no audio, the converter adds a silent
-5.1 track so DCP creation can proceed. Otherwise, the first audio stream is
-selected by default; use `--audio-stream` for a different language or mix.
+The source must contain video. If it has no audio or the selected audio stream
+is completely silent, the converter adds a silent 5.1 track so DCP creation
+can proceed, without loudness normalization. The first audio stream is selected
+by default; use `--audio-stream` for a different language or mix.
 
 Audio is prepared as follows:
 

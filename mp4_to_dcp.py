@@ -185,6 +185,10 @@ def join_audio_filters(*filters):
     return ",".join(filter(None, filters))
 
 
+class SilentAudioError(RuntimeError):
+    """The selected stream contains no measurable audio signal."""
+
+
 def parse_loudnorm_stats(output):
     matches = re.findall(r'\{\s*"input_i".*?\}', output, flags=re.DOTALL)
     if not matches:
@@ -205,6 +209,13 @@ def parse_loudnorm_stats(output):
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
         raise RuntimeError("FFmpeg returned invalid loudness measurements.") from error
 
+    if (
+        numeric_stats["input_i"] == -math.inf
+        and numeric_stats["input_tp"] == -math.inf
+        and math.isfinite(numeric_stats["input_lra"])
+        and not any(math.isnan(value) for value in numeric_stats.values())
+    ):
+        raise SilentAudioError("The selected audio stream is silent.")
     if not all(math.isfinite(value) for value in numeric_stats.values()):
         raise RuntimeError(
             "The audio is silent or too quiet for reliable loudness normalization."
@@ -251,15 +262,21 @@ def create_normalized_master(
     audio_stream_index,
     preparation_filter,
 ):
+    """Return normalized levels, or None after creating a silent 5.1 master."""
     print("\n=== Measuring source loudness ===")
-    measured = analyze_audio(
-        ffmpeg,
-        input_file,
-        target_lufs,
-        max_true_peak,
-        audio_stream_index,
-        preparation_filter,
-    )
+    try:
+        measured = analyze_audio(
+            ffmpeg,
+            input_file,
+            target_lufs,
+            max_true_peak,
+            audio_stream_index,
+            preparation_filter,
+        )
+    except SilentAudioError:
+        print("Selected audio stream is silent; adding a silent 5.1 track.")
+        create_silent_master(ffmpeg, input_file, master_file)
+        return None
     print(f"Source integrated loudness: {measured['input_i']:.1f} LUFS")
     print(f"Source true peak: {measured['input_tp']:.1f} dBTP")
 
@@ -719,8 +736,9 @@ def convert_one(args, input_file, output_dir):
         print(f"DCP name: {name}")
         print(f"Content type: {args.content_type} ({CONTENT_TYPES[args.content_type]})")
 
+        silent_audio = not audio
         if audio:
-            create_normalized_master(
+            master_stats = create_normalized_master(
                 ffmpeg,
                 input_file,
                 master_file,
@@ -729,10 +747,10 @@ def convert_one(args, input_file, output_dir):
                 args.audio_stream,
                 preparation_filter,
             )
-            master_label = "Normalized master"
+            silent_audio = master_stats is None
         else:
             create_silent_master(ffmpeg, input_file, master_file)
-            master_label = "Silent master"
+        master_label = "Silent master" if silent_audio else "Normalized master"
         slide = find_slide(input_file)
         if slide:
             append_slide(ffmpeg, ffprobe, master_file, slide,
@@ -765,7 +783,7 @@ def convert_one(args, input_file, output_dir):
                     f"{format_name.capitalize()} DCP sound MXF",
                 )
                 dcp_stats = None
-                if audio:
+                if not silent_audio:
                     dcp_stats = analyze_audio(
                         ffmpeg,
                         sound_file,
