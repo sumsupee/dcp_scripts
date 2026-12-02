@@ -163,6 +163,20 @@ $HOME/DCPs/trailer_DCP_Scope/
 
 The exact finished DCP directories are printed after a successful conversion.
 
+The script checks five short windows across the source for baked-in black
+borders around a scope picture. When the combined picture bounds have a scope
+display ratio (2.30–2.45:1), it removes those borders before DCP scaling. This
+allows scope pictures letterboxed inside a 16:9 MP4 to fill the Scope container
+instead of appearing boxed on all four sides. Native scope sources retain their
+framing, including anamorphic pixel ratios. Other aspect ratios keep their
+original framing; a 16:9 picture will still have side bars in a Scope DCP.
+
+Border removal uses a lossless FFV1 intermediate, which can require more disk
+space. Optional end slides are fitted after border removal to preserve all text.
+Detection is based on samples; review sources with changing aspect ratios,
+very dark scenes, or subtitles in the bars. Use `--no-auto-crop` to keep the
+complete source canvas. Existing DCPs must be regenerated to apply this change.
+
 ## Convert every MP4 and MKV in a folder
 
 Pass a directory instead of a file:
@@ -262,6 +276,7 @@ python3 mp4_to_dcp.py INPUT_FILE_OR_DIRECTORY
     [--name NAME]
     [--content-type trailer|feature]
     [--format both|flat|scope]
+    [--no-auto-crop]
     [--output-dir DIRECTORY]
     [--overwrite]
     [--audio-stream NUMBER]

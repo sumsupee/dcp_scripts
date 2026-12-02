@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 import argparse
+from fractions import Fraction
 from slide_support import add_slide_arguments, append_slide, find_slide
 import json
 import math
@@ -503,6 +504,88 @@ def find_dcp_directory(project_dir):
     return asset_maps[0].parent
 
 
+def detect_scope_crop(ffmpeg, ffprobe, input_file):
+    """Find baked-in scope borders, conservatively combining five sample windows.
+
+    Use the union of visible picture bounds so a dark shot cannot vote to cut
+    into a brighter one. Unknown geometry, black samples and non-scope pictures
+    are left alone. Pixel aspect ratio matters for anamorphic sources.
+    """
+    result = subprocess.run(
+        [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_streams",
+         "-show_format", "-of", "json", os.fspath(input_file)],
+        check=True, capture_output=True, text=True,
+    )
+    try:
+        info = json.loads(result.stdout)
+        video = info["streams"][0]
+        width, height = int(video["width"]), int(video["height"])
+        duration = float(video.get("duration") or info["format"]["duration"])
+        sar_text = video.get("sample_aspect_ratio") or "1:1"
+        sar = Fraction(sar_text.replace(":", "/")) if sar_text not in ("N/A", "0:1") else Fraction(1)
+        if width <= 0 or height <= 0 or sar <= 0 or not math.isfinite(duration) or duration <= 0:
+            return None
+        # cropdetect works after FFmpeg's autorotation; do not mix its bounds
+        # with coded dimensions for rotated sources.
+        if any(float(side.get("rotation", 0)) % 360 for side in video.get("side_data_list", [])):
+            return None
+    except (KeyError, IndexError, TypeError, ValueError, ZeroDivisionError):
+        return None
+
+    bounds = []
+    sample_seconds = min(2.0, duration / 10)
+    for fraction in (0.1, 0.3, 0.5, 0.7, 0.9):
+        sample = subprocess.run(
+            [ffmpeg, "-hide_banner", "-nostdin", "-ss", str(duration * fraction),
+             "-i", os.fspath(input_file), "-t", str(sample_seconds),
+             "-map", "0:v:0", "-an", "-sn", "-vf",
+             "cropdetect=limit=0.094:round=2:reset=0:skip=0", "-f", "null", "-"],
+            check=True, capture_output=True, text=True,
+        )
+        rectangles = []
+        for match in re.finditer(r"crop=(-?\d+):(-?\d+):(-?\d+):(-?\d+)", sample.stderr):
+            w, h, x, y = map(int, match.groups())
+            if w > 0 and h > 0 and x >= 0 and y >= 0 and x + w <= width and y + h <= height:
+                rectangles.append((x, y, x + w, y + h))
+        if rectangles:
+            bounds.extend(rectangles)
+        else:
+            # A sample without usable picture makes automatic cropping uncertain.
+            return None
+    left = min(rect[0] for rect in bounds) // 2 * 2
+    top = min(rect[1] for rect in bounds) // 2 * 2
+    right = min(width, (max(rect[2] for rect in bounds) + 1) // 2 * 2)
+    bottom = min(height, (max(rect[3] for rect in bounds) + 1) // 2 * 2)
+    cropped_width, cropped_height = right - left, bottom - top
+    ratio = cropped_width * float(sar) / cropped_height
+    if not 2.30 <= ratio <= 2.45:
+        return None
+    if cropped_width * cropped_height < width * height / 2:
+        return None
+    if width - cropped_width < 4 and height - cropped_height < 4:
+        return None
+    return cropped_width, cropped_height, left, top
+
+
+def crop_scope_master(ffmpeg, master_file, crop):
+    """Remove detected borders losslessly before fitting any optional end slide."""
+    cropped_file = master_file.with_name(f"{master_file.stem}_cropped.mkv")
+    crop_text = ":".join(map(str, crop))
+    print(f"Removing baked-in scope borders: crop={crop_text}")
+    try:
+        subprocess.run(
+            [ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", os.fspath(master_file),
+             "-map", "0:v:0", "-map", "0:a:0", "-map_metadata", "0",
+             "-vf", f"crop={crop_text}", "-c:v", "ffv1", "-c:a", "copy",
+             os.fspath(cropped_file)],
+            check=True,
+        )
+        os.replace(cropped_file, master_file)
+    finally:
+        if cropped_file.exists():
+            cropped_file.unlink()
+
+
 def create_dcp(create_tool, cli_tool, input_file, project_dir, name, content_type, format_name):
     container_ratio = CONTAINERS[format_name]
     display_format = format_name.capitalize()
@@ -612,6 +695,11 @@ def parse_args():
         choices=("both", "flat", "scope"),
         default="both",
         help="container format to create (default: both)",
+    )
+    parser.add_argument(
+        "--no-auto-crop",
+        action="store_true",
+        help="keep source borders instead of detecting and removing baked-in scope bars",
     )
     parser.add_argument(
         "--output-dir",
@@ -751,6 +839,13 @@ def convert_one(args, input_file, output_dir):
         else:
             create_silent_master(ffmpeg, input_file, master_file)
         master_label = "Silent master" if silent_audio else "Normalized master"
+        if not getattr(args, "no_auto_crop", False):
+            print("\n=== Checking source for baked-in scope borders ===")
+            crop = detect_scope_crop(ffmpeg, ffprobe, input_file)
+            if crop:
+                crop_scope_master(ffmpeg, master_file, crop)
+            else:
+                print("No confirmed scope borders; preserving source framing.")
         slide = find_slide(input_file)
         if slide:
             append_slide(ffmpeg, ffprobe, master_file, slide,
